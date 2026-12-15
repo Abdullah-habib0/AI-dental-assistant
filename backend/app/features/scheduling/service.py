@@ -134,7 +134,8 @@ async def _find_patient(
 
 
 async def _get_owned_appointment(
-    session: AsyncSession, appointment_id: int, user: User | None, phone: str | None
+    session: AsyncSession, appointment_id: int, user: User | None, phone: str | None,
+    expected: tuple[str, int] | None = None,
 ) -> Appointment:
     """The appointment, but only if it belongs to whoever is asking.
 
@@ -150,6 +151,8 @@ async def _get_owned_appointment(
         raise SchedulingError("That appointment has already been cancelled.")
     if appointment.start_time <= utcnow():
         raise SchedulingError("That appointment has already started or passed.")
+    if expected is not None and expected != (appointment.start_time.isoformat(), appointment.dentist_id):
+        raise SchedulingError("The appointment has changed. Please check the current details first.")
     return appointment
 
 
@@ -266,10 +269,11 @@ async def cancel_appointment(
     appointment_id: int,
     user: User | None = None,
     phone: str | None = None,
+    expected: tuple[str, int] | None = None,
 ) -> Appointment:
     """Mark it cancelled and free the time. The appointment row is kept as history."""
     async with session.begin():
-        appointment = await _get_owned_appointment(session, appointment_id, user, phone)
+        appointment = await _get_owned_appointment(session, appointment_id, user, phone, expected)
         appointment.status = "cancelled"
         await repository.delete_slots_for_appointment(session, appointment.id)
 
@@ -283,6 +287,7 @@ async def reschedule_appointment(
     user: User | None = None,
     phone: str | None = None,
     new_dentist_slug: str | None = None,
+    expected: tuple[str, int] | None = None,
 ) -> Appointment:
     """Move an appointment to a new time, and optionally a different dentist.
 
@@ -290,7 +295,7 @@ async def reschedule_appointment(
     exactly as it was.
     """
     async with session.begin():
-        appointment = await _get_owned_appointment(session, appointment_id, user, phone)
+        appointment = await _get_owned_appointment(session, appointment_id, user, phone, expected)
         needed = (appointment.end_time - appointment.start_time) // _STEP
         _check_start_time(new_start_time, needed)
 

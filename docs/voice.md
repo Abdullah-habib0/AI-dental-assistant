@@ -1,14 +1,32 @@
 # Browser voice demo
 
-The chat widget offers an optional English call with the fictional Bright Smile Dental receptionist. It can explain public prices, hours, and clinic policies. Use fictional information. Appointment management is available through text chat. Voice has no appointment, patient lookup, transfer, or callback tools.
+The chat widget offers an optional English call with the fictional Bright Smile Dental receptionist. It explains prices, hours and policies, checks availability and can book, look up, move or cancel appointments. Use fictional information. Transfers and callbacks remain unavailable.
 
 ## What runs where
 
 - Next.js checks the request origin and asks FastAPI for a short-lived LiveKit token using the website secret. The browser can publish microphone audio and subscribe to the receptionist in one randomly named room.
 - LiveKit dispatches the Python worker named `dental-receptionist`. Silero detects speech and LiveKit's CPU-based `v1-mini` detects turns. By default LiveKit Inference supplies Deepgram Nova-3 for recognition and Cartesia Sonic 3 for playback. These models consume the project's inference allowance. [Turn detection](https://docs.livekit.io/agents/logic/turns/turn-detector/) · [Speech recognition](https://docs.livekit.io/agents/models/stt/deepgram/) · [Speech synthesis](https://docs.livekit.io/agents/models/tts/cartesia/)
-- The worker sends finalized text to FastAPI. The existing safety classifier runs first. Routine turns use the Groq agent, database facts and the clinic document search tool. The default voice safety responses are location-neutral. Set `VOICE_EMERGENCY_REPLY` for approved alternative wording.
+- The worker sends finalized text to FastAPI. The existing safety classifier runs first. Routine turns use the Groq agent, database facts, clinic document search and the same scheduling service as chat. The default voice safety responses are location-neutral. Set `VOICE_EMERGENCY_REPLY` for approved alternative wording.
 - FastAPI stores reservations and active calls in the shared `voice_sessions` table. Any API instance can start a reserved call, respond or hang up. Unclaimed rooms expire after 60 seconds. The defaults allow one active or reserved call, up to 180 seconds, 30 turns and 40 seconds of silence.
 - A newer turn or hangup invalidates an unfinished reply. Only replies the worker confirms it played in full enter the next turn's history. The worker disables session recording and text input/output in the room. Speech and text still go to their respective providers.
+
+## Managing appointments by voice
+
+The website sends the login token to FastAPI when reserving a room. Only the user ID
+is saved in the encrypted call context. The worker and browser room token receive no
+login credentials. Signed-in callers manage their account's appointments. Guests
+must say the fictional mobile number used for a guest booking. A matching number
+is a demo ownership check and would need stronger verification for real patients.
+
+For example, ask for a check-up on a weekday and choose an available time.
+Give a made-up full name and mobile number, including the leading zero. Listen to
+the whole summary before saying “Yes, please.” Ask when the appointment is, move it,
+then cancel it. Each change needs its own summary and confirmation. Interrupting the
+summary, changing the request or ending the call invalidates that approval.
+
+The model can prepare a change. FastAPI performs it only after the worker acknowledges
+playback and the next utterance explicitly approves it. The appointment and cached
+result commit together. These appointment records persist after the call like chat bookings.
 
 ## Shared sessions and cleanup
 
@@ -18,7 +36,8 @@ database. It only creates the new table and its expiry index if missing. Startup
 creates missing tables. The local SQLite fallback works for processes sharing one file.
 
 The application stores no audio. It encrypts up to eight recent turns including the
-latest response for retries, using a per-room key derived from `SECRET_KEY`. Rotating
+latest response for retries and tool results for the two most recent turns, using a
+per-room key derived from `SECRET_KEY`. Rotating
 the secret during a call invalidates its context. Voice text stays separate from chat.
 Hangup deletes the row. Expired sessions become unusable even if no worker reports
 the disconnect. Encrypted rows left by a crash are removed on the next reservation,

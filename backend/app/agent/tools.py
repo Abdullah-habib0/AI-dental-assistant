@@ -28,6 +28,7 @@ from langchain_core.messages import BaseMessage, HumanMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langchain_core.tools import tool
 from langgraph.prebuilt import InjectedState
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.db.session import SessionLocal
@@ -226,7 +227,8 @@ async def prepare_cancellation(
         "Ready to cancel - NOT cancelled yet:\n" + await _describe([appointment])
         + "\nRead this back and ask the patient to confirm. Call confirm_action only after they say yes."
     )
-    return summary, {"action": "cancel", "appointment_id": appointment_id, "phone": phone}
+    return summary, {"action": "cancel", "appointment_id": appointment_id, "phone": phone,
+                     "original_start": appointment.start_time.isoformat(), "original_dentist": appointment.dentist_id}
 
 
 @tool(response_format="content_and_artifact")
@@ -260,7 +262,8 @@ async def prepare_reschedule(
         + "\nRead this back and ask the patient to confirm. Call confirm_action only after they say yes."
     )
     action = {"action": "reschedule", "appointment_id": appointment_id, "new_start_time": start.isoformat(),
-              "phone": phone, "new_dentist_slug": new_dentist_slug}
+              "phone": phone, "new_dentist_slug": new_dentist_slug,
+              "original_start": appointment.start_time.isoformat(), "original_dentist": appointment.dentist_id}
     return summary, action
 
 
@@ -275,33 +278,36 @@ async def confirm_action(
     if action is None:
         return problem, {"handled": False}
 
-    user, kind = _user(config), action["action"]
     try:
         async with SessionLocal() as session:
-            if kind == "book":
-                details = scheduling.PatientDetails(action["full_name"], action["phone"], action["email"])
-                appointment = await scheduling.book_appointment(
-                    session, action["service_slug"], action["dentist_slug"],
-                    datetime.fromisoformat(action["start_time"]), details, user=user,
-                )
-                done = "Booked."
-            elif kind == "cancel":
-                appointment = await scheduling.cancel_appointment(
-                    session, action["appointment_id"], user=user, phone=action["phone"]
-                )
-                done = "Cancelled."
-            else:
-                appointment = await scheduling.reschedule_appointment(
-                    session, action["appointment_id"], datetime.fromisoformat(action["new_start_time"]),
-                    user=user, phone=action["phone"], new_dentist_slug=action["new_dentist_slug"],
-                )
-                done = "Moved."
+            done, appointment = await apply_action(session, action, _user(config))
     except scheduling.SlotTaken as exc:
         # Taken by someone else between the summary and the "yes". Nothing changed.
         return f"Not done: {exc} Nothing was changed. Offer other times, and prepare again.", {"handled": True}
     except (clinic_service.NotFound, scheduling.SchedulingError) as exc:
         return f"Not done: {exc} Nothing was changed.", {"handled": True}
     return f"{done}\n" + await _describe([appointment]), {"handled": True}
+
+
+async def apply_action(session: AsyncSession, action: dict, user: User | None) -> tuple[str, Appointment]:
+    """Shared write path after the channel has validated the patient's confirmation."""
+    if action["action"] == "book":
+        details = scheduling.PatientDetails(action["full_name"], action["phone"], action["email"])
+        return "Booked.", await scheduling.book_appointment(
+            session, action["service_slug"], action["dentist_slug"],
+            datetime.fromisoformat(action["start_time"]), details, user=user,
+        )
+    original = (action.get("original_start"), action.get("original_dentist"))
+    if action["action"] == "cancel":
+        return "Cancelled.", await scheduling.cancel_appointment(
+            session, action["appointment_id"], user=user, phone=action["phone"], expected=original,
+        )
+    if action["action"] == "reschedule":
+        return "Moved.", await scheduling.reschedule_appointment(
+            session, action["appointment_id"], datetime.fromisoformat(action["new_start_time"]),
+            user=user, phone=action["phone"], new_dentist_slug=action["new_dentist_slug"], expected=original,
+        )
+    raise ValueError("Unknown appointment action")
 
 
 # --- The rule that confirming needs a reply ----------------------------------------

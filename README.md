@@ -177,7 +177,9 @@ isn't part of the repo yet.
 
 For the optional browser call demo, see [Voice setup and testing](docs/voice.md).
 Voice starts disabled. The receptionist can answer public questions using the same
-clinic data and safety checks as chat. Appointment actions stay in text chat.
+clinic data and safety checks as chat. Both channels can find available times,
+book, look up, reschedule and cancel appointments. Voice requires a fully played
+summary and a separate spoken confirmation before making a change.
 
 **You'll need** Python 3.14, Node.js 20 or later, a [Groq](https://console.groq.com)
 key for chat and a Qdrant Cloud cluster with inference enabled for document search.
