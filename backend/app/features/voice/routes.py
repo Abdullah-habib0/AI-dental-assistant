@@ -2,9 +2,11 @@ import hmac
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.rate_limiting import RateLimit
+from app.db.session import get_session
 from app.features.voice import service
 
 token_limit = RateLimit(3, 60)
@@ -43,24 +45,24 @@ class TurnRequest(CallRequest):
 
 
 @router.post("/token", dependencies=[Depends(token_limit)])
-async def token(request: Request, response: Response):
+async def token(request: Request, response: Response, session: AsyncSession = Depends(get_session)):
     sent = request.headers.get("x-frontend-secret", "").encode()
     if not hmac.compare_digest(sent, (settings.frontend_secret or "").encode()):
         raise HTTPException(401, "Website authentication required.")
     response.headers["Cache-Control"] = "no-store"
-    return service.browser_token()
+    return await service.browser_token(session)
 
 
 @router.post("/start", dependencies=[Depends(worker)])
-async def start(data: CallRequest):
-    return service.start(data.call_id)
+async def start(data: CallRequest, session: AsyncSession = Depends(get_session)):
+    return await service.start(session, data.call_id)
 
 
 @router.post("/turn", dependencies=[Depends(worker)])
-async def turn(data: TurnRequest):
-    return await service.turn(data.call_id, data.turn_id, data.text, data.played_turn_id)
+async def turn(data: TurnRequest, session: AsyncSession = Depends(get_session)):
+    return await service.turn(session, data.call_id, data.turn_id, data.text, data.played_turn_id)
 
 
 @router.post("/end", dependencies=[Depends(worker)], status_code=204)
-async def end(data: CallRequest):
-    service.end(data.call_id)
+async def end(data: CallRequest, session: AsyncSession = Depends(get_session)):
+    await service.end(session, data.call_id)

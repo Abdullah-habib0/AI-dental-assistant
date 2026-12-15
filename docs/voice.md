@@ -7,8 +7,23 @@ The chat widget offers an optional English call with the fictional Bright Smile 
 - Next.js checks the request origin and asks FastAPI for a short-lived LiveKit token using the website secret. The browser can publish microphone audio and subscribe to the receptionist in one randomly named room.
 - LiveKit dispatches the Python worker named `dental-receptionist`. Silero detects speech and LiveKit's CPU-based `v1-mini` detects turns. By default LiveKit Inference supplies Deepgram Nova-3 for recognition and Cartesia Sonic 3 for playback. These models consume the project's inference allowance. [Turn detection](https://docs.livekit.io/agents/logic/turns/turn-detector/) · [Speech recognition](https://docs.livekit.io/agents/models/stt/deepgram/) · [Speech synthesis](https://docs.livekit.io/agents/models/tts/cartesia/)
 - The worker sends finalized text to FastAPI. The existing safety classifier runs first. Routine turns use the Groq agent, database facts and the clinic document search tool. The default voice safety responses are location-neutral. Set `VOICE_EMERGENCY_REPLY` for approved alternative wording.
-- Call history lives in one FastAPI process. Run one replica with one Uvicorn worker. Each unclaimed room expires after 60 seconds. The defaults allow one call at a time, up to 180 seconds, 30 turns and 40 seconds of silence. Interruption cancels playback and suppresses pending answers. Only fully played replies enter the next turn's history.
-- The worker disables session recording and text input/output in the room. It logs aggregate model usage. Speech and text still go to their respective providers. The demo stores no raw audio or permanent voice transcript in the application database.
+- FastAPI stores reservations and active calls in the shared `voice_sessions` table. Any API instance can start a reserved call, respond or hang up. Unclaimed rooms expire after 60 seconds. The defaults allow one active or reserved call, up to 180 seconds, 30 turns and 40 seconds of silence.
+- A newer turn or hangup invalidates an unfinished reply. Only replies the worker confirms it played in full enter the next turn's history. The worker disables session recording and text input/output in the room. Speech and text still go to their respective providers.
+
+## Shared sessions and cleanup
+
+Use the same Neon `DATABASE_URL` and strong `SECRET_KEY` on every backend instance. Run
+`python -m scripts.migrate_voice_sessions` from `backend` before rolling out to an existing
+database. It only creates the new table and its expiry index if missing. Startup also
+creates missing tables. The local SQLite fallback works for processes sharing one file.
+
+The application stores no audio. It encrypts up to eight recent turns including the
+latest response for retries, using a per-room key derived from `SECRET_KEY`. Rotating
+the secret during a call invalidates its context. Voice text stays separate from chat.
+Hangup deletes the row. Expired sessions become unusable even if no worker reports
+the disconnect. Encrypted rows left by a crash are removed on the next reservation,
+backend startup or attempted use of that expired call. Deletion may therefore lag
+expiry on an idle deployment. Use fictional information only.
 
 ## Prepare a LiveKit project
 
