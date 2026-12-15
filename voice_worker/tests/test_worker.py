@@ -2,7 +2,7 @@ import asyncio
 import os
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import httpx
 from livekit.agents import llm
@@ -34,7 +34,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_complete_playback_acknowledged(self):
         self.backend.turn.return_value = {"reply": "**Hello**", "end_call": False}
         await (await self.submit("hello"))
-        self.session.say.assert_called_once_with("Hello", allow_interruptions=True)
+        self.session.say.assert_called_once_with("Hello", audio=ANY, allow_interruptions=True)
         self.speech.interrupted = True
         await (await self.submit("second"))
         self.backend.turn.assert_awaited_with(2, "second", 1)

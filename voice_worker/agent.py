@@ -1,18 +1,18 @@
 import asyncio
 import logging
+import os
 import re
 from collections.abc import Awaitable, Callable
 
 import httpx
+from livekit import rtc
 from livekit.agents import Agent, llm
 
 from backend_client import Backend
+from speech_http import RATE, RECEPTIONIST, pcm, synthesize
 
 logger = logging.getLogger(__name__)
-GREETING = (
-    "Hi, I'm the AI receptionist at Bright Smile Dental. This is a fictional clinic demo. "
-    "Please use made-up details. I can't provide clinical care or callbacks. How can I help?"
-)
+GREETING = "Hi, I'm the AI receptionist at Bright Smile Dental. How can I help you today?"
 
 
 def spoken(text: str) -> str:
@@ -31,6 +31,25 @@ class Receptionist(Agent):
         self.pending: asyncio.Task | None = None
         self.finished = asyncio.Event()
         self.reason = "ended"
+
+    async def audio(self, text: str):
+        try:
+            data = await synthesize(text, os.getenv("VOICE_TTS_VOICE") or RECEPTIONIST)
+            samples = pcm(data)
+            # LiveKit accepts raw PCM. Keep frames short for barge-in.
+            size = RATE // 50 * 2
+            for offset in range(0, len(samples), size):
+                block = samples[offset:offset + size]
+                yield rtc.AudioFrame(block, RATE, 1, len(block) // 2)
+        except httpx.HTTPStatusError as exc:
+            logger.warning("Cartesia returned HTTP %d", exc.response.status_code)
+            self.stop("quota" if exc.response.status_code in (402, 429) else "error")
+        except Exception as exc:
+            logger.warning("Cartesia playback failed (%s)", type(exc).__name__)
+            self.stop("error")
+
+    def say(self, text: str):
+        return self.session.say(text, audio=self.audio(text), allow_interruptions=True)
 
     def stop(self, reason: str = "ended"):
         if not self.finished.is_set():
@@ -71,7 +90,7 @@ class Receptionist(Agent):
             result = await self.backend.turn(number, text, self.played)
             if self.pending is not asyncio.current_task() or self.finished.is_set():
                 return
-            speech = self.session.say(spoken(result["reply"]), allow_interruptions=True)
+            speech = self.say(spoken(result["reply"]))
             await speech.wait_for_playout()
             if not speech.interrupted and self.pending is asyncio.current_task():
                 self.played = number

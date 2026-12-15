@@ -28,10 +28,6 @@ def create_session() -> AgentSession:
             "interruption": {"enabled": True, "mode": "vad", "resume_false_interruption": False},
         },
         stt=inference.STT(model=os.getenv("VOICE_STT_MODEL", "deepgram/nova-3"), language="en"),
-        tts=inference.TTS(
-            model=os.getenv("VOICE_TTS_MODEL", "cartesia/sonic-3"),
-            voice=os.getenv("VOICE_TTS_VOICE", "3d5ce2fb-e56c-42f0-9ed9-4662484063b4"),
-        ),
         user_away_timeout=40,
     )
 
@@ -90,7 +86,7 @@ async def entrypoint(ctx: JobContext):
                     participant_identity=participant.identity, text_input=False, text_output=False,
                 ),
             )
-            session.say(GREETING, allow_interruptions=True)
+            session.say(GREETING, audio=agent.audio(GREETING), allow_interruptions=True)
             await agent.finished.wait()
     except TimeoutError:
         agent.stop("ended")
