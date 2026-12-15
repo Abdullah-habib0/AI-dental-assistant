@@ -4,4 +4,5 @@
 !main.py
 !backend_client.py
 !agent.py
+!speech_http.py
 !requirements.txt

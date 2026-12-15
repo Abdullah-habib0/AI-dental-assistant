@@ -7,6 +7,6 @@ COPY requirements.txt .
 RUN python -m pip install --no-cache-dir -r requirements.txt
 RUN useradd --create-home --user-group --uid 10001 dentalworker
 USER dentalworker
-COPY agent.py backend_client.py main.py ./
+COPY agent.py backend_client.py speech_http.py main.py ./
 RUN python -m livekit.agents download-files
 CMD ["python", "-m", "livekit.agents", "start", "main.py"]
