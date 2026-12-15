@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.rate_limiting import RateLimit
 from app.db.session import get_session
+from app.features.auth.dependencies import OptionalUser
 from app.features.voice import service
 
 token_limit = RateLimit(3, 60)
@@ -45,12 +46,14 @@ class TurnRequest(CallRequest):
 
 
 @router.post("/token", dependencies=[Depends(token_limit)])
-async def token(request: Request, response: Response, session: AsyncSession = Depends(get_session)):
+async def token(request: Request, response: Response, user: OptionalUser, session: AsyncSession = Depends(get_session)):
     sent = request.headers.get("x-frontend-secret", "").encode()
     if not hmac.compare_digest(sent, (settings.frontend_secret or "").encode()):
         raise HTTPException(401, "Website authentication required.")
+    if "authorization" in request.headers and user is None:
+        raise HTTPException(401, "Sign in again before starting a call.")
     response.headers["Cache-Control"] = "no-store"
-    return await service.browser_token(session)
+    return await service.browser_token(session, user)
 
 
 @router.post("/start", dependencies=[Depends(worker)])

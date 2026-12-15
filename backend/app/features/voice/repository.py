@@ -17,7 +17,7 @@ async def purge_expired(session: AsyncSession) -> None:
     await session.execute(delete(VoiceSession).where(VoiceSession.expires_at <= utcnow()))
 
 
-async def reserve(session: AsyncSession, call_id: str, seconds: int) -> None:
+async def reserve(session: AsyncSession, call_id: str, seconds: int, *, context: bytes | None = None) -> None:
     async with session.begin():
         # Counting rows alone races when two instances see the last free slot.
         # SQLite already takes a write lock with BEGIN IMMEDIATE.
@@ -27,7 +27,8 @@ async def reserve(session: AsyncSession, call_id: str, seconds: int) -> None:
         count = await session.scalar(select(func.count()).select_from(VoiceSession))
         if count >= settings.voice_max_concurrent_calls:
             raise HTTPException(429, "The receptionist is busy. Please try again shortly.")
-        session.add(VoiceSession(id=call_id, expires_at=utcnow() + timedelta(seconds=seconds)))
+        session.add(VoiceSession(id=call_id, expires_at=utcnow() + timedelta(seconds=seconds),
+                                 encrypted_context=context))
 
 
 @asynccontextmanager

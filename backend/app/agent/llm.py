@@ -10,7 +10,7 @@ from langchain_groq import ChatGroq
 
 from app.agent.graph import build_agent_graph
 from app.agent.safety import make_classifier
-from app.agent.tools import ALL_TOOLS, search_clinic_documents
+from app.agent.tools import ALL_TOOLS
 from app.core.config import settings
 
 
@@ -38,7 +38,7 @@ def get_voice_agent():
     return build_agent_graph(
         chat_model=make_chat_model(settings.llm_model),
         classify=make_classifier(make_chat_model(settings.safety_model)),
-        tools=[search_clinic_documents],
+        tools=ALL_TOOLS,
         voice=True,
     )
 

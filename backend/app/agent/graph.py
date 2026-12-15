@@ -23,7 +23,7 @@ from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
-from app.agent import prompts, voice_prompts
+from app.agent import prompts, voice_actions, voice_prompts
 from app.agent.safety import Classifier
 from app.agent.tools import NOTHING_WAITING, confirmation_status
 from app.core.config import settings
@@ -37,6 +37,7 @@ _CLINIC_TZ = ZoneInfo(settings.clinic_timezone)
 
 class AgentState(MessagesState):
     urgency: str
+    voice_action: dict | None
 
 
 @dataclass
@@ -51,6 +52,7 @@ class TurnResult:
     #   "step_limit"  the agent kept calling tools until it hit the limit
     #   "empty"       the agent's answer was blank
     failure: str | None = None
+    voice_action: dict | None = None
 
 
 # The ways it asks, all seen in real runs: "please confirm", "confirm if this is correct",
@@ -73,6 +75,10 @@ def _tool_failed(error: Exception) -> str:
 
 
 def build_agent_graph(chat_model: BaseChatModel, classify: Classifier, tools: list[BaseTool], *, voice: bool = False):
+    if voice:
+        # Voice commits only after playback and explicit approval, inside the
+        # same transaction that stores the completed turn.
+        tools = [tool for tool in tools if tool.name != "confirm_action"]
     tool_model = chat_model.bind_tools(tools)
     must_use_a_tool = chat_model.bind_tools(tools, tool_choice="required")
 
@@ -98,14 +104,19 @@ def build_agent_graph(chat_model: BaseChatModel, classify: Classifier, tools: li
         return {"messages": [AIMessage(reply)]}
 
     async def agent(state: AgentState, config: RunnableConfig) -> dict:
+        if voice:
+            automatic = voice_actions.automatic_reply(state["messages"])
+            if automatic:
+                return automatic
         now = datetime.now(UTC).astimezone(_CLINIC_TZ)
         # Read fresh every time, so a price changed in the database is used straight away.
         async with SessionLocal() as session:
             services = await clinic_service.get_services(session)
             dentists = await clinic_service.get_dentists(session)
-        status = None if voice else confirmation_status(state["messages"])
-        if status is None:
-            instructions = SystemMessage(voice_prompts.instructions(now, services, dentists))
+        signed_in = config.get("configurable", {}).get("user") is not None
+        status = confirmation_status(state["messages"])
+        if voice:
+            instructions = SystemMessage(voice_prompts.instructions(now, services, dentists, signed_in=signed_in))
         else:
             instructions = SystemMessage(
                 prompts.agent_instructions(now, services, dentists) + "\n\nRight now: " + status
@@ -120,6 +131,8 @@ def build_agent_graph(chat_model: BaseChatModel, classify: Classifier, tools: li
             response = await must_use_a_tool.ainvoke(
                 [instructions, *state["messages"], response, SystemMessage(prompts.PREPARE_FIRST)], config
             )
+        if voice:
+            response = voice_actions.check_request(response, state["messages"], signed_in)
         return {"messages": [response]}
 
     graph = StateGraph(AgentState)
@@ -168,7 +181,7 @@ async def run_turn(graph, history: list[BaseMessage], message: str, user: User |
     reply = new_messages[-1].content if isinstance(new_messages[-1], AIMessage) else ""
     if not reply.strip():
         return _failed(patient_message, urgency, "empty")
-    return TurnResult(reply, new_messages, urgency)
+    return TurnResult(reply, new_messages, urgency, voice_action=result.get("voice_action"))
 
 
 def _failed(patient_message: HumanMessage, urgency: str, failure: str) -> TurnResult:

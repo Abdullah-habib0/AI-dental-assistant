@@ -8,7 +8,7 @@ from langchain_core.messages import AIMessage
 
 from app.agent import llm
 from app.agent.graph import TurnResult, build_agent_graph, run_turn
-from app.agent.tools import search_clinic_documents
+from app.agent.tools import ALL_TOOLS, search_clinic_documents
 from app.agent.voice_prompts import UNAVAILABLE
 from app.core.config import settings
 from app.core.time import utcnow
@@ -230,7 +230,7 @@ async def test_safety_before_voice_model(level):
         assert result.reply == UNAVAILABLE
 
 
-async def test_voice_graph_binds_only_public_tool(monkeypatch):
+async def test_voice_graph_can_prepare_but_cannot_bypass_spoken_confirmation(monkeypatch):
     bound = []
 
     class Spy(FakeModel):
@@ -241,7 +241,7 @@ async def test_voice_graph_binds_only_public_tool(monkeypatch):
         async def _agenerate(self, messages, **kwargs):
             assert "fictional dental clinic" in messages[0].content
             assert "299.00" in messages[0].content
-            assert "prepare_booking" not in messages[0].content
+            assert "prepare_booking" in messages[0].content
             return await super()._agenerate(messages, **kwargs)
 
     async def routine(text):
@@ -250,5 +250,5 @@ async def test_voice_graph_binds_only_public_tool(monkeypatch):
     monkeypatch.setattr(llm, "make_classifier", lambda model: routine)
     monkeypatch.setattr(llm, "make_chat_model", lambda name: Spy(messages=iter([AIMessage("Hello")])))
     result = await run_turn(llm.get_voice_agent(), [], "hi", None)
-    assert set(bound) == {"search_clinic_documents"}
+    assert set(bound) == {tool.name for tool in ALL_TOOLS} - {"confirm_action"}
     assert result.reply == "Hello"
