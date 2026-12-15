@@ -42,8 +42,42 @@ def _numbers(text: str) -> list[str]:
     return "".join(tokens).split()
 
 
+def _name_words(text: str) -> str:
+    return " ".join(re.findall(r"\w+", text.casefold()))
+
+
+def _name_spoken(name: str, text: str) -> bool:
+    words = _name_words(re.sub(r"\S+@\S+", "", text))
+    return bool(re.search(r"(?<!dr )(?<!doctor )(?<!dentist )\b" + re.escape(name) + r"\b", words))
+
+
+def _email_spoken(email: str, text: str) -> bool:
+    # Compare whole addresses, including when speech recognition spells out punctuation.
+    text = re.sub(r"\s+at\s+", "@", text.casefold())
+    text = re.sub(r"\s+dot\s+", ".", text)
+    text = re.sub(r"\s*@\s*", "@", text)
+    return bool(re.search(r"(?<![\w.+-])" + re.escape(email) + r"(?![\w+-]|\.\w)", text))
+
+
+def missing_booking_detail(args: dict, messages: list[BaseMessage]) -> str | None:
+    """Require evidence from caller turns, never tool output or the agent's own readback."""
+    turns = [m.text for m in messages if isinstance(m, HumanMessage)]
+    name = _name_words(str(args.get("full_name") or ""))
+    # A mobile number, an email local part or the requested dentist is not a patient name.
+    if (len(name.split()) < 2 or not all(word.isalpha() for word in name.split())
+            or not any(_name_spoken(name, text) for text in turns)):
+        return "What is your full name? You can also give an email address if you like."
+    email = str(args.get("email") or "").strip().casefold()
+    if email and not any(_email_spoken(email, text) for text in turns):
+        return "Would you like to give an email address, or should I leave it blank?"
+    digits = re.sub(r"\D", "", str(args.get("phone") or ""))
+    if len(digits) < 7 or not any(digits in _numbers(text) for text in turns):
+        return "Could you say the full mobile number, one digit at a time?"
+    return None
+
+
 def check_request(reply: AIMessage, messages: list[BaseMessage], signed_in: bool) -> AIMessage:
-    """Do not let the model invent a guest's phone or perform several changes together."""
+    """Do not let the model invent patient details or perform several changes together."""
     calls = reply.tool_calls
     verified_lookup = False
     for message in reversed(messages):
@@ -63,7 +97,11 @@ def check_request(reply: AIMessage, messages: list[BaseMessage], signed_in: bool
     if sum(c["name"] in PREPARE_TOOLS for c in calls) > 1:
         return AIMessage("Let's handle one appointment at a time. Which one should we start with?")
     for call in calls:
-        needs_mobile = call["name"] == "prepare_booking" or (
+        if call["name"] == "prepare_booking":
+            if question := missing_booking_detail(call["args"], messages):
+                return AIMessage(question)
+            continue
+        needs_mobile = (
             not signed_in and call["name"] in {"find_my_appointments", "prepare_reschedule", "prepare_cancellation"}
         )
         if needs_mobile:
@@ -106,6 +144,10 @@ def automatic_reply(messages: list[BaseMessage]) -> dict | None:
     if not action:
         return None
     if explicit_yes(latest.text, action["action"]):
+        # Also protect summaries prepared before an upgrade or with missing history.
+        if action["action"] == "book":
+            if question := missing_booking_detail(action, messages[:-1]):
+                return {"messages": [AIMessage(question)]}
         # Only the voice service can consume this instruction, under the call row lock.
         return {"messages": [AIMessage("Let me check that.")], "voice_action": action}
     words = " ".join(re.findall(r"\w+", latest.text.casefold()))

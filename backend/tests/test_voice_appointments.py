@@ -187,3 +187,51 @@ async def test_model_cannot_claim_a_booking_without_writing(client, monkeypatch)
     say = await dial(client)
     assert "haven't changed" in await say(1, REQUEST)
     assert await appointment_count() == 0
+
+
+async def test_phone_only_never_books_invented_patient(client, monkeypatch):
+    invented = prepare()
+    invented.tool_calls[0]["args"].update(full_name="John Doe", email="johndoe@example.com")
+    model(monkeypatch, invented, calls("confirm_action"))
+    say = await dial(client)
+    question = await say(1, f"Book Monday at ten. My number is {ALI_PHONE}.")
+    assert "full name" in question and "email" in question
+    assert "John Doe" not in question and "example.com" not in question
+    assert "booked" not in await say(2, "Yes", 1)
+    assert await appointment_count() == 0
+
+
+async def test_invented_email_can_be_skipped(client, monkeypatch):
+    invented = prepare()
+    invented.tool_calls[0]["args"]["email"] = "johndoe@example.com"
+    model(monkeypatch, invented, prepare())
+    say = await dial(client)
+    question = await say(1, REQUEST)
+    assert "leave it blank" in question and "johndoe" not in question
+    summary = await say(2, "No email, thanks.", 1)
+    assert "Shall I book" in summary and "email" not in summary
+    assert "booked" in await say(3, "Yes", 2)
+    assert await appointment_count() == 1
+
+
+async def test_voice_contact_details_across_turns(client, monkeypatch):
+    booking = prepare()
+    booking.tool_calls[0]["args"]["email"] = "ali@example.com"
+    model(monkeypatch, prepare(), booking)
+    say = await dial(client)
+    assert "full name" in await say(1, f"Monday at ten. My number is {ALI_PHONE}.")
+    summary = await say(2, "My name is Ali Khan. Email is ali at example dot com.", 1)
+    assert "Ali Khan" in summary and "ali@example.com" in summary
+    assert "booked" in await say(3, "Yes", 2)
+
+
+async def test_stale_summary_is_not_identity_evidence(client, monkeypatch):
+    from app.agent import voice_actions
+
+    model(monkeypatch, prepare())
+    say = await dial(client)
+    # Simulate a summary already issued by a previous backend version.
+    monkeypatch.setattr(voice_actions, "check_request", lambda response, *_: response)
+    assert "Ali Khan" in await say(1, f"Book Monday at ten. My number is {ALI_PHONE}.")
+    assert "full name" in await say(2, "Yes", 1)
+    assert await appointment_count() == 0
