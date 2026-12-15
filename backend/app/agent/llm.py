@@ -4,11 +4,13 @@ This is the only file that knows the models come from Groq. Switching provider m
 changing make_chat_model - the graph, tools and prompts don't change.
 """
 
+from functools import lru_cache
+
 from langchain_groq import ChatGroq
 
 from app.agent.graph import build_agent_graph
 from app.agent.safety import make_classifier
-from app.agent.tools import ALL_TOOLS
+from app.agent.tools import ALL_TOOLS, search_clinic_documents
 from app.core.config import settings
 
 
@@ -29,6 +31,16 @@ def make_chat_model(model_name: str) -> ChatGroq:
 
 
 _agent = None
+
+
+@lru_cache(maxsize=1)
+def get_voice_agent():
+    return build_agent_graph(
+        chat_model=make_chat_model(settings.llm_model),
+        classify=make_classifier(make_chat_model(settings.safety_model)),
+        tools=[search_clinic_documents],
+        voice=True,
+    )
 
 
 def get_agent():

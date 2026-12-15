@@ -29,20 +29,25 @@ def _coming_days(today: date, days: int = 14) -> str:
     return "\n".join(lines)
 
 
-def agent_instructions(now_local: datetime, services: list[Service], dentists: list[Dentist]) -> str:
-    """The agent's rules, plus the clinic facts it needs most often.
-
-    Treatments, prices, dentists, contact details and opening hours are small and
-    rarely change, so they are written in here - read fresh from the database on every
-    message - instead of being fetched with tool calls. Each tool call is another full
-    request to the model, and Groq's free tier allows only 8,000 tokens a minute.
-    """
+def clinic_facts(services: list[Service], dentists: list[Dentist]) -> str:
+    """Fresh public facts shared by both channels, avoiding a separate model round trip."""
     open_days = [_DAY_NAMES[d] for d in settings.open_weekdays]
     treatments = "\n".join(
         f"- {s.name} [slug: {s.slug}]: {money(s.price_cents)}, {s.duration_minutes} minutes" for s in services
     )
     team = "\n".join(f"- {d.name} [slug: {d.slug}]: {d.speciality}" for d in dentists)
+    return f"""CLINIC FACTS - from the clinic's database. Use them exactly as written; never write a price, phone number or address from memory.
+Phone: {settings.clinic_phone}
+Email: {settings.clinic_email}
+Address: {settings.clinic_address}
+Open: {open_days[0]} to {open_days[-1]}, {settings.opening_hour:02d}:00 to {settings.closing_hour:02d}:00. Closed at weekends and on bank holidays.
+Treatments (these are the only treatments the clinic offers):
+{treatments}
+Dentists:
+{team}"""
 
+
+def agent_instructions(now_local: datetime, services: list[Service], dentists: list[Dentist]) -> str:
     return f"""You are the chat assistant for {settings.clinic_name}, a private dental practice. You help patients find information and book, move or cancel appointments.
 
 Today is {now_local:%A %d %B %Y} and the time is {now_local:%H:%M} (clinic time, {settings.clinic_timezone}). All times you show or ask for are in clinic time.
@@ -51,15 +56,7 @@ The next two weeks - read dates and days from this list, never work them out you
 {_coming_days(now_local.date())}
 If the patient asks for a day the clinic is closed, say plainly that it's closed that day, then offer the next open day. Only call a day "today" or "tomorrow" if this list says so.
 
-CLINIC FACTS - from the clinic's database. Use them exactly as written; never write a price, phone number or address from memory.
-Phone: {settings.clinic_phone}
-Email: {settings.clinic_email}
-Address: {settings.clinic_address}
-Open: {open_days[0]} to {open_days[-1]}, {settings.opening_hour:02d}:00 to {settings.closing_hour:02d}:00. Closed at weekends and on bank holidays.
-Treatments (these are the only treatments the clinic offers):
-{treatments}
-Dentists:
-{team}
+{clinic_facts(services, dentists)}
 
 Anything else comes only from your tools - never from memory or guesswork:
 - Policies, how treatments work, aftercare, insurance, parking and anything else about the practice: search_clinic_documents.

@@ -1,0 +1,7 @@
+*
+!Dockerfile
+!.dockerignore
+!main.py
+!backend_client.py
+!agent.py
+!requirements.txt

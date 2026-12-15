@@ -19,6 +19,7 @@ from app.core.config import settings
 from app.features.knowledge.chunking import chunk_document, split_to_fit
 from app.features.knowledge.pdf_reader import ParsedDocument, Section, read_pdf
 from app.features.knowledge.service import (
+    EmbeddedIndex,
     KnowledgeBase,
     KnowledgeIndexOutdated,
     KnowledgeNotIngested,
@@ -40,9 +41,6 @@ class FakeEmbedder:
     def __init__(self, name: str = "fake-embedder"):
         self.name = name
 
-    def count_tokens(self, text: str) -> int:
-        return words(text)
-
     def embed_documents(self, texts):
         return [self._vector(t) for t in texts]
 
@@ -59,7 +57,7 @@ class FakeEmbedder:
 
 def make_knowledge_base(embedder=None, client=None) -> KnowledgeBase:
     store = VectorStore(client or QdrantClient(":memory:"), "test_knowledge")
-    return KnowledgeBase(embedder or FakeEmbedder(), store, settings.knowledge_max_chunk_tokens)
+    return KnowledgeBase(EmbeddedIndex(embedder or FakeEmbedder(), store), settings.knowledge_max_chunk_tokens)
 
 
 def source_sections(pdf: Path) -> dict[str, str]:
@@ -170,7 +168,10 @@ def test_one_huge_sentence_is_still_split():
 async def test_ingest_then_search_finds_the_right_section():
     kb = make_knowledge_base()
     per_file = kb.ingest(PDFS)
-    assert sum(per_file.values()) == sum(len(read_pdf(p).sections) for p in PDFS)
+    # The real chunk budget splits the implant aftercare section into two passages.
+    expected = {p.name: len(read_pdf(p).sections) for p in PDFS}
+    expected["04_aftercare_instructions.pdf"] += 1
+    assert per_file == expected
 
     results = await kb.search("dry socket bad taste extraction", min_score=0.0)
     assert results[0].heading == "Dry socket after a tooth extraction"
@@ -202,6 +203,15 @@ async def test_vectors_from_another_model_are_refused_not_silently_mixed():
         # Even with a cut-off so high that nothing would pass - this must not quietly
         # come back empty.
         await make_knowledge_base(FakeEmbedder("new-model"), client).search("dry socket", min_score=0.99)
+
+
+async def test_vectors_of_another_dimension_require_reindexing():
+    client = QdrantClient(":memory:")
+    make_knowledge_base(client=client).ingest(PDFS)
+    changed = FakeEmbedder()
+    changed.dimension = 512
+    with pytest.raises(KnowledgeIndexOutdated):
+        await make_knowledge_base(changed, client).search("cancellation")
 
 
 async def test_re_ingesting_replaces_rather_than_duplicates():

@@ -1,14 +1,11 @@
 from collections.abc import AsyncGenerator
 
-from sqlalchemy import event
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy import event, make_url
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import settings
 
-engine = create_async_engine(settings.database_url)
 
-
-@event.listens_for(engine.sync_engine, "connect")
 def _configure_sqlite(dbapi_connection, _record) -> None:
     """Runs once every time a new connection to the database file is opened."""
     cursor = dbapi_connection.cursor()
@@ -21,7 +18,6 @@ def _configure_sqlite(dbapi_connection, _record) -> None:
     dbapi_connection.isolation_level = None
 
 
-@event.listens_for(engine.sync_engine, "begin")
 def _begin_immediate(conn) -> None:
     """Take the write lock at the START of a transaction, not halfway through.
 
@@ -30,6 +26,24 @@ def _begin_immediate(conn) -> None:
     conn.exec_driver_sql("BEGIN IMMEDIATE")
 
 
+def build_engine(database_url: str) -> AsyncEngine:
+    url = make_url(database_url)
+    if url.get_backend_name() in {"postgres", "postgresql"}:
+        # Psycopg accepts Neon's sslmode and channel_binding parameters directly.
+        return create_async_engine(
+            url.set(drivername="postgresql+psycopg"),
+            pool_pre_ping=True,
+            hide_parameters=True,
+        )
+    if url.get_backend_name() != "sqlite":
+        raise ValueError("DATABASE_URL must point to PostgreSQL or SQLite")
+    db = create_async_engine(url.set(drivername="sqlite+aiosqlite"))
+    event.listen(db.sync_engine, "connect", _configure_sqlite)
+    event.listen(db.sync_engine, "begin", _begin_immediate)
+    return db
+
+
+engine = build_engine(settings.database_url)
 SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
 
 

@@ -3,7 +3,7 @@
 Run it from the backend folder:   python -m scripts.chat_cli
 Type 'quit' to stop. Stop the web server first - both need the knowledge base folder.
 
-Bookings made here are real: they go into clinic.db like any other.
+Bookings made here go into the configured application database.
 """
 
 import asyncio
@@ -39,4 +39,4 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    asyncio.run(main(), loop_factory=asyncio.SelectorEventLoop)

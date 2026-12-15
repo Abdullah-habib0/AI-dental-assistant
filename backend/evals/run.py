@@ -179,7 +179,7 @@ def write_report(results: list[dict], tokens: int, minutes: float) -> Path:
     lines = [
         "# Eval results", "",
         f"Run on {datetime.now():%d %B %Y at %H:%M}. Agent model `{settings.llm_model}`, safety model "
-        f"`{settings.safety_model}`, embeddings `{settings.embedding_model}`.", "",
+        f"`{settings.safety_model}`, document search `{settings.knowledge_search}`.", "",
         f"**{passed} of {len(scored)} cases passed.**"
         + (f" {len(not_run)} couldn't run and aren't counted." if not_run else "")
         + f" This run: {tokens:,} tokens, {minutes:.1f} minutes.", "",

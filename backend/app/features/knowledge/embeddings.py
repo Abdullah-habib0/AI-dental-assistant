@@ -1,71 +1,69 @@
-"""Turns text into vectors with a Hugging Face model, run locally on the CPU.
+"""Embed short clinic passages and search questions through OpenRouter."""
 
-This is the only file that knows which model is used. Swapping models means changing
-this file and re-running the ingest script - nothing else.
+import math
 
-The model is used through `transformers` directly rather than `sentence-transformers`.
-On the development machine, sentence-transformers pulls in scipy, and Windows blocks one
-of scipy's compiled files, so it cannot run there.
-"""
+import httpx
 
-import os
-import threading
-
-# Hugging Face prints a long warning on Windows about symlinks. It is harmless: the model
-# files are simply copied instead of linked. Must be set before transformers is imported.
-os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
-
-# BGE models search better when questions - and only questions - start with this.
-_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+_ENDPOINT = "https://openrouter.ai/api/v1/embeddings"
 _BATCH_SIZE = 32
 
 
+class EmbeddingUnavailable(RuntimeError):
+    """A safe message for the search API and the indexing script."""
+
+
 class Embedder:
-    def __init__(self, model_name: str):
-        # Imported here, not at the top, so starting the app or running tests does not
-        # load PyTorch until something actually needs to embed text.
-        import torch
-        from transformers import AutoModel, AutoTokenizer
-        from transformers.utils import logging
-
-        logging.set_verbosity_error()
-        self._torch = torch
-        self._tokenizer = AutoTokenizer.from_pretrained(model_name)
-        self._model = AutoModel.from_pretrained(model_name).eval()
-        self._lock = threading.Lock()
-
+    def __init__(self, model_name: str, api_key: str | None):
+        if not api_key or not api_key.strip():
+            raise EmbeddingUnavailable("Set OPENROUTER_API_KEY in the backend environment.")
+        if not model_name.endswith(":free"):
+            raise EmbeddingUnavailable("The demo requires a free OpenRouter embedding model.")
         self.name = model_name
-        self.dimension: int = self._model.config.hidden_size
-        self.max_tokens: int = self._tokenizer.model_max_length
-
-    def count_tokens(self, text: str) -> int:
-        """Tokens the model will see, including its two special start and end tokens."""
-        return len(self._tokenizer.encode(text, add_special_tokens=True))
+        self._key = api_key.strip()
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        # Refuse anything too long instead of letting the model quietly cut it short.
-        # The chunker keeps chunks well under the limit, so this only fires on a bug.
-        for text in texts:
-            if self.count_tokens(text) > self.max_tokens:
-                raise ValueError(
-                    f"Text is longer than the model's {self.max_tokens}-token limit: {text[:80]!r}..."
-                )
         vectors = []
         for start in range(0, len(texts), _BATCH_SIZE):
-            vectors.extend(self._embed(texts[start : start + _BATCH_SIZE], truncate=False))
+            vectors.extend(self._embed(texts[start : start + _BATCH_SIZE], "document"))
+        if vectors and any(len(v) != len(vectors[0]) for v in vectors):
+            raise EmbeddingUnavailable("Embedding dimensions changed during indexing.")
         return vectors
 
     def embed_query(self, question: str) -> list[float]:
-        # A question long enough to hit the limit is cut short rather than refused: the
-        # point of a question is nearly always near its start, and refusing would break
-        # the chat over an unusually long message.
-        return self._embed([_QUERY_PREFIX + question], truncate=True)[0]
+        return self._embed([question], "query")[0]
 
-    def _embed(self, texts: list[str], truncate: bool) -> list[list[float]]:
-        limit = {"truncation": True, "max_length": self.max_tokens} if truncate else {}
-        batch = self._tokenizer(texts, padding=True, return_tensors="pt", **limit)
-        # One embedding at a time: the model is shared by every request.
-        with self._lock, self._torch.no_grad():
-            output = self._model(**batch).last_hidden_state[:, 0]  # BGE uses the first token
-        # Length 1, so comparing two vectors is a simple dot product.
-        return self._torch.nn.functional.normalize(output, dim=-1).tolist()
+    def _embed(self, texts: list[str], input_type: str) -> list[list[float]]:
+        try:
+            response = httpx.post(
+                _ENDPOINT,
+                headers={"Authorization": f"Bearer {self._key}"},
+                json={
+                    "model": self.name,
+                    "input": texts,
+                    "input_type": input_type,
+                    "encoding_format": "float",
+                },
+                timeout=httpx.Timeout(10 if input_type == "query" else 60, connect=5),
+            )
+            response.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            raise EmbeddingUnavailable(
+                f"OpenRouter embedding request failed (HTTP {exc.response.status_code})."
+            ) from None
+        except httpx.RequestError:
+            raise EmbeddingUnavailable("OpenRouter embedding service is unreachable.") from None
+
+        # Match each vector to its source even when the provider reorders a batch.
+        try:
+            items = sorted(response.json()["data"], key=lambda item: item["index"])
+            if [item["index"] for item in items] != list(range(len(texts))):
+                raise ValueError
+            vectors = [item["embedding"] for item in items]
+            for vector in vectors:
+                if not isinstance(vector, list) or not vector or len(vector) != len(vectors[0]):
+                    raise ValueError
+                if not all(math.isfinite(value) for value in vector) or not any(vector):
+                    raise ValueError
+            return vectors
+        except (KeyError, TypeError, ValueError, OverflowError):
+            raise EmbeddingUnavailable("OpenRouter returned invalid embedding data.") from None

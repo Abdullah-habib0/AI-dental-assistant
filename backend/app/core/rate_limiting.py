@@ -90,5 +90,6 @@ class RateLimit:
 chat_per_minute = RateLimit(limit=10, per_seconds=60)
 chat_per_day = RateLimit(limit=200, per_seconds=24 * 60 * 60)
 auth_per_minute = RateLimit(limit=5, per_seconds=60)
+search_per_minute = RateLimit(limit=10, per_seconds=60)
 
-ALL_LIMITS = [chat_per_minute, chat_per_day, auth_per_minute]
+ALL_LIMITS = [chat_per_minute, chat_per_day, auth_per_minute, search_per_minute]
