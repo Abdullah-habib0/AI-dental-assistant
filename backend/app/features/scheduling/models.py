@@ -26,6 +26,7 @@ class Patient(Base):
             "phone",
             unique=True,
             sqlite_where=text("user_id IS NULL"),
+            postgresql_where=text("user_id IS NULL"),
         ),
     )
 
@@ -35,7 +36,7 @@ class Patient(Base):
         Integer, ForeignKey("users.id"), unique=True, index=True, nullable=True
     )
     full_name: Mapped[str] = mapped_column(String(120), nullable=False)
-    email: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    email: Mapped[str | None] = mapped_column(String(254), nullable=True)
     phone: Mapped[str] = mapped_column(String(30), index=True, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=utcnow)
 

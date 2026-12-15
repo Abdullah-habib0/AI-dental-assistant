@@ -4,16 +4,18 @@ Run it from the backend folder, after adding or changing a PDF:
 
     python -m scripts.ingest_knowledge
 
-Stop the web server first. Qdrant's local mode lets only one program use its folder at a
-time, and the running server holds it.
+For local storage, stop the server first. For cloud storage, use a new collection name.
 """
 
 import sys
 import time
 from pathlib import Path
 
+from qdrant_client.http.exceptions import ApiException
+
 from app.core.config import settings
-from app.features.knowledge.service import close_knowledge_base, get_knowledge_base
+from app.features.knowledge.embeddings import EmbeddingUnavailable
+from app.features.knowledge.service import KnowledgeStoreUnavailable, close_knowledge_base, get_knowledge_base
 
 
 def main() -> None:
@@ -29,7 +31,7 @@ def main() -> None:
             sys.exit("The Qdrant folder is in use - probably by the running web server. Stop it, then try again.")
         raise
 
-    print(f"Embedding model: {settings.embedding_model}")
+    print(f"Search mode: {settings.knowledge_search}")
     try:
         per_file = knowledge.ingest(pdfs)
     finally:
@@ -40,4 +42,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (EmbeddingUnavailable, KnowledgeStoreUnavailable) as exc:
+        sys.exit(str(exc))
+    except ApiException:
+        sys.exit("Qdrant request failed. Check connectivity and the database key permissions.")

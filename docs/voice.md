@@ -1,0 +1,53 @@
+# Browser voice demo
+
+The chat widget offers an optional English call with the fictional Bright Smile Dental receptionist. It can explain public prices, hours, and clinic policies. Use fictional information. Appointment management is available through text chat. Voice has no appointment, patient lookup, transfer, or callback tools.
+
+## What runs where
+
+- Next.js checks the request origin and asks FastAPI for a short-lived LiveKit token using the website secret. The browser can publish microphone audio and subscribe to the receptionist in one randomly named room.
+- LiveKit dispatches the Python worker named `dental-receptionist`. Silero detects speech and LiveKit's CPU-based `v1-mini` detects turns. By default LiveKit Inference supplies Deepgram Nova-3 for recognition and Cartesia Sonic 3 for playback. These models consume the project's inference allowance. [Turn detection](https://docs.livekit.io/agents/logic/turns/turn-detector/) · [Speech recognition](https://docs.livekit.io/agents/models/stt/deepgram/) · [Speech synthesis](https://docs.livekit.io/agents/models/tts/cartesia/)
+- The worker sends finalized text to FastAPI. The existing safety classifier runs first. Routine turns use the Groq agent, database facts and the clinic document search tool. The default voice safety responses are location-neutral. Set `VOICE_EMERGENCY_REPLY` for approved alternative wording.
+- Call history lives in one FastAPI process. Run one replica with one Uvicorn worker. Each unclaimed room expires after 60 seconds. The defaults allow one call at a time, up to 180 seconds, 30 turns and 40 seconds of silence. Interruption cancels playback and suppresses pending answers. Only fully played replies enter the next turn's history.
+- The worker disables session recording and text input/output in the room. It logs aggregate model usage. Speech and text still go to their respective providers. The demo stores no raw audio or permanent voice transcript in the application database.
+
+## Prepare a LiveKit project
+
+1. Create a [LiveKit Cloud](https://cloud.livekit.io/) project on the free Build plan. Check project usage, available inference credits, the two selected models and the project's eligibility. Keep billing and paid overages off. The Build allowance is a hard cap shared across the account's free projects. [LiveKit quotas](https://docs.livekit.io/deploy/admin/quotas-and-limits/)
+2. Add the project WebSocket URL (`wss://…`), API key and secret to the backend environment as `LIVEKIT_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET`. Use the dashboard's copy control for the actual secret. Selecting masked text can copy a row of dots and cause HTTP 401. Keep the existing `GROQ_API_KEY`, `SECRET_KEY` and `FRONTEND_SECRET`.
+3. Generate a separate `VOICE_SERVICE_SECRET` once with `python -c "import secrets; print(secrets.token_urlsafe(48))"` if one is missing. Use the same value on the backend and worker. Keep secrets in the hosting providers' secret settings or ignored environment files.
+4. Before making voice available, verify the backend has clinic data and an indexed knowledge base. Configure `DATABASE_URL`, `QDRANT_URL` and `QDRANT_API_KEY` on FastAPI. The default hybrid search sends document passages and search queries to Qdrant Cloud for E5 and BM25. Use a public HTTPS API origin for the hosted worker. A local API address only works for a local worker.
+5. In the `voice_worker` directory, use the LiveKit CLI with the correct project. The worker image uses Python 3.14. Configure `VOICE_API_URL` with the HTTPS origin, without `/api/v1`, and `VOICE_SERVICE_SECRET` as worker secrets. LiveKit Cloud supplies the LiveKit credentials. The initial `lk agent create` registers and deploys the worker and generates the project-specific `livekit.toml`. Keep local environment files and virtual environments out of the build. [Deployment guide](https://docs.livekit.io/deploy/agents/quickstart/) · [Secrets](https://docs.livekit.io/deploy/agents/secrets/)
+6. Set `VOICE_ENABLED=true` on FastAPI and restart it. Set `NEXT_PUBLIC_VOICE_ENABLED=true` before building Next.js, then rebuild or restart its development server. The website also needs `API_URL` and its matching `FRONTEND_SECRET`. Leave both flags false for text-only use.
+
+## Test
+
+For a local integration check, use the same project credentials in the worker's local `.env` as in the backend. The worker's `VOICE_API_URL` can be `http://127.0.0.1:8000` during development. Use separate terminals from the repository root.
+
+```powershell
+Set-Location backend
+.\venv\Scripts\python.exe -m uvicorn app.main:app --port 8000 --loop asyncio:SelectorEventLoop
+```
+
+```powershell
+Set-Location voice_worker
+# Create the environment once on a fresh checkout
+py -3.14 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m livekit.agents download-files
+.\.venv\Scripts\python.exe -m livekit.agents start main.py --dev
+```
+
+```powershell
+Set-Location ..\AI-dental-assistant-frontend
+# Install dependencies once on a fresh checkout
+npm.cmd ci
+npm.cmd run dev
+```
+
+Use HTTPS or localhost. Open **Chat with us → Voice → Start a voice call**. Allow microphone access. Check the greeting, ask about cancellation notice, interrupt a reply, mute and unmute, then end the call. Confirm the microphone indicator clears, a second call starts with fresh history and the project dashboard shows usage. Repeat with the development PC off after deployment.
+
+For offline checks, run `python -m pytest -q` in the backend environment, `python -m unittest` in the worker environment, and `npm.cmd run lint` and `npm.cmd run build` in the frontend. Live audio, provider latency and telephone eligibility require separate live checks.
+
+## Later stages
+
+Browser rooms require a reservation from the backend. Incoming telephone rooms need their own admission path and SIP dispatch configuration after the browser call is verified. Patient verification, appointment confirmations, callback records, a staff dashboard, reminders and real outbound calls are outside this first release.

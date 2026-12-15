@@ -5,12 +5,15 @@ The AI agent doesn't use this - it calls the knowledge base directly.
 
 import asyncio
 
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 
+from app.core.rate_limiting import search_per_minute
+from app.features.knowledge.embeddings import EmbeddingUnavailable
 from app.features.knowledge.service import (
     KnowledgeIndexOutdated,
     KnowledgeNotIngested,
+    KnowledgeStoreUnavailable,
     get_knowledge_base,
 )
 
@@ -26,13 +29,11 @@ class PassageOut(BaseModel):
     score: float
 
 
-@router.get("/search", response_model=list[PassageOut])
+@router.get("/search", response_model=list[PassageOut], dependencies=[Depends(search_per_minute)])
 async def search(q: str = Query(min_length=1, max_length=1000), limit: int = Query(4, ge=1, le=10)):
     """Chunks that best match the question. An empty list means nothing was relevant enough."""
-    # The first call loads the model, which takes several seconds of CPU work, so it runs
-    # in a thread rather than holding up every other request.
-    knowledge = await asyncio.to_thread(get_knowledge_base)
     try:
+        knowledge = await asyncio.to_thread(get_knowledge_base)
         return await knowledge.search(q, limit=limit)
-    except (KnowledgeNotIngested, KnowledgeIndexOutdated) as exc:
+    except (EmbeddingUnavailable, KnowledgeNotIngested, KnowledgeIndexOutdated, KnowledgeStoreUnavailable) as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc

@@ -33,9 +33,11 @@ from app.core.config import settings
 from app.db.session import SessionLocal
 from app.features.auth.models import User
 from app.features.clinic import service as clinic_service
+from app.features.knowledge.embeddings import EmbeddingUnavailable
 from app.features.knowledge.service import (
     KnowledgeIndexOutdated,
     KnowledgeNotIngested,
+    KnowledgeStoreUnavailable,
     get_knowledge_base,
 )
 from app.features.scheduling import service as scheduling
@@ -91,10 +93,10 @@ async def search_clinic_documents(question: str) -> str:
     """Search the clinic's own documents: policies, how treatments work, aftercare,
     emergencies, insurance, privacy, accessibility, parking and more. Use this for any
     question about the practice that the other tools don't cover. Ask in plain words."""
-    knowledge = await asyncio.to_thread(get_knowledge_base)
     try:
+        knowledge = await asyncio.to_thread(get_knowledge_base)
         passages = await knowledge.search(question, limit=4)
-    except (KnowledgeNotIngested, KnowledgeIndexOutdated):
+    except (EmbeddingUnavailable, KnowledgeNotIngested, KnowledgeIndexOutdated, KnowledgeStoreUnavailable):
         return "The clinic documents are unavailable right now. Do not guess - give the patient the clinic phone number."
 
     if not passages:

@@ -1,3 +1,6 @@
+from typing import Literal
+
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -17,6 +20,17 @@ class Settings(BaseSettings):
     # empty, every visitor coming through the website shares one rate limit.
     frontend_secret: str | None = None
 
+    voice_enabled: bool = False
+    voice_service_secret: str = ""
+    livekit_url: str = ""
+    livekit_api_key: str = ""
+    livekit_api_secret: str = ""
+    voice_max_duration_seconds: int = Field(180, ge=1, le=180)
+    voice_max_concurrent_calls: int = Field(1, ge=1, le=10)
+    voice_emergency_reply: str = (
+        "This could be a medical emergency. Please call your local emergency services immediately."
+    )
+
     # No default on purpose. If this is missing from .env the app refuses to start,
     # which is far better than quietly signing tokens with a key everyone can guess.
     secret_key: str
@@ -31,18 +45,20 @@ class Settings(BaseSettings):
     safety_model: str = "openai/gpt-oss-20b"  # smaller and faster; it only sorts messages
     agent_max_steps: int = 8  # tool calls allowed for one message, so a confused model can't loop forever
 
-    # Knowledge base (RAG). Changing the embedding model means running the ingest script
-    # again - search refuses to mix vectors from two different models.
-    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    # The hosted collection supports all three search modes. OpenRouter is an
+    # explicit rollback option and the baseline for the retrieval benchmark.
+    knowledge_search: Literal["e5", "bm25", "hybrid", "openrouter"] = "hybrid"
+    openrouter_api_key: str | None = Field(default=None, repr=False)
+    embedding_model: str = "nvidia/nemotron-3.5-embed-1b:free"
     knowledge_dir: str = "./data/knowledge"
+    qdrant_url: str | None = None
+    qdrant_api_key: str | None = Field(default=None, repr=False)
     qdrant_path: str = "./qdrant_data"
-    knowledge_collection: str = "clinic_knowledge"
-    knowledge_max_chunk_tokens: int = 400  # the model reads 512 at most; room left for the label
-    # Measured on 24 test questions with bge-small-en-v1.5: answerable ones scored 0.595-0.890,
-    # unanswerable ones 0.381-0.694. The ranges overlap, so this only filters out clearly
-    # off-topic questions without losing real answers. The agent must still check that the
-    # passages it gets actually answer the question. Re-measure if the model changes.
-    knowledge_min_score: float = 0.55
+    knowledge_collection: str = "clinic_knowledge_e5_bm25"
+    openrouter_collection: str = "clinic_knowledge_nemotron"
+    knowledge_max_chunk_tokens: int = Field(400, ge=40, le=400)
+    # Cosine, BM25 and rank-fusion scores are on different scales.
+    knowledge_min_score: float | None = None
 
     clinic_name: str = "Bright Smile Dental"
     clinic_phone: str = "+44 20 7946 0123"

@@ -8,6 +8,10 @@ emergencies to a fixed, human-written response instead of improvising.
 
 > Bright Smile Dental is fictional. Nothing here is medical advice.
 
+This repository contains the FastAPI backend and LiveKit voice worker. The Next.js
+website is maintained separately in `AI-dental-assistant-frontend`. The examples
+below assume the two repositories are checked out in the same parent directory.
+
 ![The home page](docs/screenshots/home.png)
 
 | The assistant booking an appointment | My appointments |
@@ -50,8 +54,8 @@ flowchart LR
     Safety -->|emergency / urgent| Fixed["Fixed reply:<br/>999 · NHS 111 · phone"]
     Safety -->|routine| Agent["LangGraph agent<br/>gpt-oss-120b"]
     Agent <--> Tools["Tools: documents · free times ·<br/>my appointments · prepare_* · confirm_action"]
-    Tools --> DB[("SQLite<br/>clinic, bookings, chats")]
-    Tools --> RAG["RAG: BGE embeddings<br/>+ Qdrant"]
+    Tools --> DB[("PostgreSQL or SQLite<br/>clinic, bookings, chats")]
+    Tools --> RAG["Qdrant Cloud<br/>E5 + BM25"]
 ```
 
 ### The agent
@@ -85,21 +89,22 @@ in Qdrant.
   position to drop repeated headers and footers, find headings (bold and larger), and
   rebuild table rows that extraction returns one cell per line. Tested word-for-word
   against the source for every section.
-- **Chunking by structure**, one section per chunk, with a recursive split as a safety net
-  for anything over 400 tokens (counted in the embedding model's own tokens - it silently
-  ignores anything past 512). Each chunk carries a "Document > Heading" label.
-- **Embeddings**: `BAAI/bge-small-en-v1.5`, run locally through `transformers`.
-- **The relevance cut-off was measured, not guessed.** On 24 test questions, answerable
-  ones scored 0.595-0.890 and unanswerable ones up to 0.694. The ranges overlap - a dental
-  question the clinic doesn't cover still *sounds* like the clinic's documents - so the
-  cut-off (0.55) only filters the clearly off-topic, and the agent is instructed to say
-  when the passages don't actually answer the question. The eval tests that.
+- **Document chunks** follow section headings. Sections longer than about 400 tokens
+  are split into smaller passages. Each carries a "Document > Heading" label.
+- **Hybrid retrieval** uses [Qdrant Cloud Inference](https://qdrant.tech/documentation/cloud/inference/)
+  to index each passage with Multilingual E5 Small for meaning and BM25 for keywords.
+  One request searches both indexes and combines the rankings with reciprocal rank
+  fusion. The agent must check whether a passage answers the question before using it.
+  Use fictional demo information. Qdrant receives passages and search queries.
+- **Latency and quality** are measured separately from answer generation.
+  See the [retrieval comparison](backend/evals/results/retrieval.md).
 
 ### Booking
 
 Free times come from the opening hours (built in clinic time, so the clocks changing is
-handled), minus the slots already taken. Booking runs in one transaction with
-`BEGIN IMMEDIATE`, and the unique constraint is the final word. Rescheduling frees the old
+handled), minus the slots already taken. Booking runs in one transaction. A unique
+constraint on dentist and slot time prevents double bookings. PostgreSQL locks each
+appointment during changes. SQLite uses `BEGIN IMMEDIATE`. Rescheduling frees the old
 slots first, so moving 13:00 to 13:30 can't clash with itself; if the new time is taken,
 nothing changes.
 
@@ -126,7 +131,7 @@ knowledge base, on a fresh database each run. Checks are rules, not an LLM judge
 are free, instant and repeatable - and every reply is also checked for invented prices or
 phone numbers.
 
-**Latest full run: 28 of 28 passed** (10 October 2026, `gpt-oss-120b` / `gpt-oss-20b`,
+**Earlier local BGE run: 28 of 28 passed** (10 October 2026, `gpt-oss-120b` / `gpt-oss-20b`,
 117,041 tokens, 22 minutes). Full report: [results/latest.md](backend/evals/results/latest.md).
 
 | Category | What it checks | Passed |
@@ -170,8 +175,12 @@ isn't part of the repo yet.
 
 ## Running it locally
 
-**You'll need** Python 3.13, Node.js 20 or later, and a free [Groq](https://console.groq.com)
-API key.
+For the optional browser call demo, see [Voice setup and testing](docs/voice.md).
+Voice starts disabled. The receptionist can answer public questions using the same
+clinic data and safety checks as chat. Appointment actions stay in text chat.
+
+**You'll need** Python 3.14, Node.js 20 or later, a [Groq](https://console.groq.com)
+key for chat and a Qdrant Cloud cluster with inference enabled for document search.
 
 **Backend**
 
@@ -180,24 +189,57 @@ cd backend
 python -m venv venv
 source venv/Scripts/activate     # macOS/Linux: source venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env             # then fill in SECRET_KEY, GROQ_API_KEY, FRONTEND_SECRET
-python -m scripts.seed           # the clinic's services, dentists and FAQs
-python -m scripts.ingest_knowledge   # read, chunk and embed the PDFs (~15 s)
-uvicorn app.main:app --port 8000
+cp .env.example .env             # fill in secrets and Qdrant settings
+python -m scripts.seed           # only for a fresh demo database
+python -m scripts.ingest_knowledge   # only for a new Qdrant collection
+uvicorn app.main:app --port 8000 --loop asyncio:SelectorEventLoop
 ```
 
-The first ingest downloads the embedding model (~130 MB). Stop the server before running
-ingest again: Qdrant's local mode allows one process per folder.
+**Qdrant Cloud**
+
+Set `QDRANT_URL` to the cluster's HTTPS endpoint and `QDRANT_API_KEY` to its
+[Database API key](https://qdrant.tech/documentation/cloud/authentication/) in
+`backend/.env`. Use a manage/write key for initial ingestion. The default
+`KNOWLEDGE_COLLECTION=clinic_knowledge_e5_bm25` holds both vectors for each passage.
+Choose `KNOWLEDGE_SEARCH=hybrid` (default), `e5` or `bm25` without reindexing.
+Leave `KNOWLEDGE_MIN_SCORE` unset to use mode-specific thresholds.
+To rebuild, run `python -m scripts.ingest_knowledge` from `backend` with a fresh
+collection name, then configure the API with that name and restart it.
+
+The optional rollback mode `KNOWLEDGE_SEARCH=openrouter` uses `OPENROUTER_API_KEY`
+and the earlier `OPENROUTER_COLLECTION=clinic_knowledge_nemotron`. Only this mode
+supports local storage when both Qdrant credentials are empty. The legacy
+`scripts.migrate_qdrant` command copies that local collection to the cloud.
+Hosted search never falls back to OpenRouter automatically.
+
+**PostgreSQL on Neon**
+
+The backend reads `DATABASE_URL` from `backend/.env`. Use the direct PostgreSQL
+connection string from Neon, including its TLS options. Keep it out of the frontend
+and voice worker. With no URL set, local development uses `backend/clinic.db`.
+On Windows, keep the selector loop option above for Psycopg.
+
+To move an existing SQLite database, stop writes and skip the seed command.
+From `backend`, set `NEON_DATABASE_URL` in `.env` to a new database's direct URL,
+then run `python -m scripts.migrate_sqlite`. The script opens `clinic.db` read-only,
+refuses to overwrite existing clinic tables, and checks each copied row before
+committing. After success, rename `NEON_DATABASE_URL` to `DATABASE_URL` and restart
+the API. Keep the original file as a snapshot. Later PostgreSQL writes stay in Neon.
 
 **Website**
 
+Open a new terminal in the backend repository root. On a fresh checkout, copy
+`.env.example` to `.env.local` in the website repository and set `FRONTEND_SECRET`
+to the same value as in `backend/.env`. Set `API_URL` to the FastAPI origin without
+`/api/v1`. The local default is `http://127.0.0.1:8000`.
+
 ```bash
-cd frontend
-npm install
-cp .env.example .env.local       # FRONTEND_SECRET must match the backend's
+cd ../AI-dental-assistant-frontend
+npm ci
 npm run dev
 ```
 
+In PowerShell, use `npm.cmd ci` and `npm.cmd run dev`.
 Open http://localhost:3000. API docs are at http://localhost:8000/docs.
 
 **Tests and eval**
@@ -208,6 +250,10 @@ pip install -r requirements-dev.txt
 pytest
 python -m evals.run
 ```
+
+For the optional PostgreSQL check, set `TEST_POSTGRES_URL` in the test process
+to a direct test database connection string. Run `python -m pytest tests/test_postgres.py`.
+The check creates a temporary schema inside a transaction and rolls it back.
 
 ## API
 
@@ -228,21 +274,23 @@ backend/
   app/
     agent/        LangGraph graph, safety check, tools, prompts, Groq client
     features/     one folder per feature: models, schemas, repository, service, routes
-      clinic/ scheduling/ knowledge/ chat/ auth/
+      clinic/ scheduling/ knowledge/ chat/ auth/ voice/
     core/         settings, security, rate limiting, time
   data/knowledge/ the clinic PDFs (and the Markdown they're built from)
   evals/          eval cases, checks and results
   tests/
-frontend/
-  src/app/        pages, Server Actions, /api/chat
-  src/components/ chat widget, site, auth
-  src/lib/        API clients, session (cookies), backend proxy
+voice_worker/
+  main.py         LiveKit worker entry point
+  agent.py        voice session and turn handling
+  backend_client.py  authenticated calls to FastAPI
+docs/
+  voice.md        browser voice setup and testing
 ```
 
 ## Tech
 
-**Backend:** FastAPI · async SQLAlchemy 2 + SQLite · LangGraph + `langchain-groq` ·
-Qdrant (local mode) · Hugging Face `transformers` + PyTorch (CPU) · pypdf · bcrypt · PyJWT
+**Backend** uses FastAPI · async SQLAlchemy 2 with PostgreSQL or SQLite · LangGraph ·
+`langchain-groq` · Qdrant Cloud Inference · pypdf · bcrypt · PyJWT
 
 **Frontend:** Next.js 16 (App Router, Cache Components, Server Actions) · React 19 ·
 Tailwind CSS 4 · shadcn/ui (Base UI) · react-markdown
@@ -255,15 +303,14 @@ Deliberately out of scope, and why:
   one-time code by SMS. A shared family phone would be one guest record.
 - **Groq's free tier is the bottleneck** - 8,000 tokens a minute and 200,000 a day per
   model. Someone chatting quickly waits; heavy use would need a paid tier.
-- **SQLite and in-memory rate limits** suit a single server. Several servers would need
-  Postgres and a shared store such as Redis.
-- **No migrations** - tables are created with `create_all`. Changing a table means
-  recreating the database; a real deployment would use Alembic.
+- **In-memory rate limits and voice sessions** require one API process until shared
+  storage is added.
+- **Schema changes** need versioned migrations. The SQLite import handles the initial
+  move to PostgreSQL. Startup creates missing tables and leaves existing tables unchanged.
 - **An unknown treatment URL returns 200 with `noindex`, not 404**, because the layout
   streams and a streamed response's status can't change.
 - **No admin dashboard, email verification or password reset**, and no staff roles.
-- **The embedding model runs in the API process** (~570 MB measured), which rules out the
-  smallest hosting plans.
+- **Document search** needs the configured Qdrant Cloud collection and hosted models.
 - **Not a medical device, and no compliance claimed.** The assistant gives administrative
   help and clinic-approved information only.
 

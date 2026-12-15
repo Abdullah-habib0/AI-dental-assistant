@@ -7,6 +7,8 @@ deleting is fine; saving is service.py's job, so a booking happens completely or
 from datetime import datetime
 
 from sqlalchemy import delete, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.features.scheduling.models import Appointment, AppointmentSlot, Patient
@@ -14,8 +16,24 @@ from app.features.scheduling.models import Appointment, AppointmentSlot, Patient
 # --- Patients ---------------------------------------------------------------------
 
 
-def add_patient(session: AsyncSession, patient: Patient) -> None:
-    session.add(patient)
+async def save_patient(
+    session: AsyncSession, user_id: int | None, full_name: str, phone: str, email: str | None
+) -> Patient:
+    """Concurrent first bookings for one patient must resolve to the same row."""
+    insert = pg_insert if session.get_bind().dialect.name == "postgresql" else sqlite_insert
+    values = {"full_name": full_name, "phone": phone}
+    if email:
+        values["email"] = email
+    statement = insert(Patient).values(user_id=user_id, **values)
+    if user_id is None:
+        statement = statement.on_conflict_do_update(
+            index_elements=[Patient.phone], index_where=Patient.user_id.is_(None), set_=values
+        )
+    else:
+        statement = statement.on_conflict_do_update(index_elements=[Patient.user_id], set_=values)
+    return (await session.scalars(
+        statement.returning(Patient), execution_options={"populate_existing": True}
+    )).one()
 
 
 async def get_patient_by_user_id(session: AsyncSession, user_id: int) -> Patient | None:
@@ -38,7 +56,8 @@ def add_appointment(session: AsyncSession, appointment: Appointment) -> None:
 
 
 async def get_appointment_by_id(session: AsyncSession, appointment_id: int) -> Appointment | None:
-    return await session.get(Appointment, appointment_id)
+    # Serialize cancellation and rescheduling of the same appointment on PostgreSQL.
+    return await session.get(Appointment, appointment_id, with_for_update=True, populate_existing=True)
 
 
 async def get_upcoming_appointments(

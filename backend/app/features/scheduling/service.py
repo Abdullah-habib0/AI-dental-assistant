@@ -117,23 +117,9 @@ async def _find_or_create_patient(
     phone = _tidy_phone(details.phone)
     email = details.email.strip() if details.email else None
 
-    if user is not None:
-        patient = await repository.get_patient_by_user_id(session, user.id)
-        if patient is None:
-            patient = Patient(user_id=user.id, full_name="", phone=phone)
-            repository.add_patient(session, patient)
-        patient.phone = phone
-    else:
-        patient = await repository.get_guest_patient_by_phone(session, phone)
-        if patient is None:
-            patient = Patient(full_name="", phone=phone)
-            repository.add_patient(session, patient)
-
-    # Keep details current, so a name typed wrong last time is fixed by booking again.
-    patient.full_name = details.full_name.strip()
-    if email:
-        patient.email = email
-    return patient
+    return await repository.save_patient(
+        session, user.id if user else None, details.full_name.strip(), phone, email
+    )
 
 
 async def _find_patient(
@@ -258,7 +244,6 @@ async def book_appointment(
         _check_start_time(start_time, needed)
 
         patient = await _find_or_create_patient(session, details, user)
-        await session.flush()  # gives the new patient an id
 
         appointment = Appointment(
             patient_id=patient.id,

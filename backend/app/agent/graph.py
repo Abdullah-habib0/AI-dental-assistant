@@ -23,7 +23,7 @@ from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
-from app.agent import prompts
+from app.agent import prompts, voice_prompts
 from app.agent.safety import Classifier
 from app.agent.tools import NOTHING_WAITING, confirmation_status
 from app.core.config import settings
@@ -72,7 +72,7 @@ def _tool_failed(error: Exception) -> str:
     return "That tool failed unexpectedly. Apologise, and give the patient the clinic phone number."
 
 
-def build_agent_graph(chat_model: BaseChatModel, classify: Classifier, tools: list[BaseTool]):
+def build_agent_graph(chat_model: BaseChatModel, classify: Classifier, tools: list[BaseTool], *, voice: bool = False):
     tool_model = chat_model.bind_tools(tools)
     must_use_a_tool = chat_model.bind_tools(tools, tool_choice="required")
 
@@ -89,6 +89,8 @@ def build_agent_graph(chat_model: BaseChatModel, classify: Classifier, tools: li
         return "agent" if state["urgency"] == "routine" else "escalate"
 
     def escalate(state: AgentState) -> dict:
+        if voice:
+            return {"messages": [AIMessage(voice_prompts.safety_reply(state["urgency"]))]}
         reply = {
             "emergency": prompts.emergency_reply,
             "urgent": prompts.urgent_reply,
@@ -101,10 +103,13 @@ def build_agent_graph(chat_model: BaseChatModel, classify: Classifier, tools: li
         async with SessionLocal() as session:
             services = await clinic_service.get_services(session)
             dentists = await clinic_service.get_dentists(session)
-        status = confirmation_status(state["messages"])
-        instructions = SystemMessage(
-            prompts.agent_instructions(now, services, dentists) + "\n\nRight now: " + status
-        )
+        status = None if voice else confirmation_status(state["messages"])
+        if status is None:
+            instructions = SystemMessage(voice_prompts.instructions(now, services, dentists))
+        else:
+            instructions = SystemMessage(
+                prompts.agent_instructions(now, services, dentists) + "\n\nRight now: " + status
+            )
         response = await tool_model.ainvoke([instructions, *state["messages"]], config)
         if status == NOTHING_WAITING and _asks_for_a_yes(response):
             # It asked the patient to confirm something it never prepared, or that has

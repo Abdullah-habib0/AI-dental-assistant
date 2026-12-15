@@ -6,6 +6,7 @@ leaves nothing behind.
 
 import secrets
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import security
@@ -69,7 +70,16 @@ async def register(
 
         # Writes the user so the database hands back its id, which the refresh token
         # needs. Still inside the transaction - nothing is final until it closes.
-        await session.flush()
+        try:
+            await session.flush()
+        except IntegrityError as exc:
+            # A concurrent PostgreSQL registration may have won after our lookup.
+            if (
+                getattr(exc.orig, "sqlstate", None) == "23505"
+                and exc.orig.diag.constraint_name == "ix_users_email"
+            ):
+                raise EmailAlreadyUsed("That email address is already registered.") from exc
+            raise
 
         refresh_token = await _issue_refresh_token(session, user.id)
         access_token = security.create_access_token(user.id)

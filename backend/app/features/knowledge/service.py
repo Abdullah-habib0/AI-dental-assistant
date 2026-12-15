@@ -16,12 +16,16 @@ from typing import Protocol
 from qdrant_client import QdrantClient
 
 from app.core.config import settings
-from app.features.knowledge.chunking import Chunk, chunk_document
+from app.features.knowledge.chunking import Chunk, chunk_document, estimate_tokens
+from app.features.knowledge.embeddings import Embedder
+from app.features.knowledge.inference import HostedIndex
 from app.features.knowledge.pdf_reader import read_pdf
 from app.features.knowledge.vector_store import (  # noqa: F401  (re-exported for callers)
     KnowledgeIndexOutdated,
     KnowledgeNotIngested,
+    KnowledgeStoreUnavailable,
     VectorStore,
+    cloud_client,
 )
 
 _MAX_QUESTION_CHARS = 1000
@@ -32,7 +36,6 @@ class EmbedderLike(Protocol):
 
     name: str
 
-    def count_tokens(self, text: str) -> int: ...
     def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
     def embed_query(self, question: str) -> list[float]: ...
 
@@ -53,10 +56,29 @@ class Passage:
         return f"{self.document} > {self.heading}\n{self.text}"
 
 
+class EmbeddedIndex:
+    """Legacy path for precomputed vectors and the offline test embedder."""
+
+    def __init__(self, embedder: EmbedderLike, store: VectorStore):
+        self.embedder = embedder
+        self.store = store
+
+    def ingest(self, chunks: list[Chunk]) -> None:
+        self.store.check_ingest_target()
+        vectors = self.embedder.embed_documents([c.labelled_text for c in chunks])
+        self.store.replace_all(chunks, vectors, self.embedder.name)
+
+    def search(self, question: str, limit: int, min_score: float | None) -> list[tuple[float, dict]]:
+        vector = self.embedder.embed_query(question)
+        return self.store.search(vector, limit, 0.35 if min_score is None else min_score, self.embedder.name)
+
+    def close(self) -> None:
+        self.store.close()
+
+
 class KnowledgeBase:
-    def __init__(self, embedder: EmbedderLike, store: VectorStore, max_chunk_tokens: int):
-        self._embedder = embedder
-        self._store = store
+    def __init__(self, index: HostedIndex | EmbeddedIndex, max_chunk_tokens: int):
+        self.index = index
         self._max_chunk_tokens = max_chunk_tokens
 
     def ingest(self, pdf_paths: list[Path]) -> dict[str, int]:
@@ -72,12 +94,11 @@ class KnowledgeBase:
         chunks: list[Chunk] = []
         per_file: dict[str, int] = {}
         for path in sorted(pdf_paths):
-            document_chunks = chunk_document(read_pdf(path), self._embedder.count_tokens, self._max_chunk_tokens)
+            document_chunks = chunk_document(read_pdf(path), estimate_tokens, self._max_chunk_tokens)
             per_file[path.name] = len(document_chunks)
             chunks.extend(document_chunks)
 
-        vectors = self._embedder.embed_documents([c.labelled_text for c in chunks])
-        self._store.replace_all(chunks, vectors, self._embedder.name)
+        self.index.ingest(chunks)
         return per_file
 
     async def search(self, question: str, limit: int = 4, min_score: float | None = None) -> list[Passage]:
@@ -93,13 +114,7 @@ class KnowledgeBase:
             raise ValueError(f"Questions are limited to {_MAX_QUESTION_CHARS} characters.")
 
         cut_off = settings.knowledge_min_score if min_score is None else min_score
-        # Embedding is slow CPU work. Running it in a thread keeps the server answering
-        # other requests in the meantime.
-        return await asyncio.to_thread(self._search, question, limit, cut_off)
-
-    def _search(self, question: str, limit: int, min_score: float) -> list[Passage]:
-        vector = self._embedder.embed_query(question)
-        hits = self._store.search(vector, limit, min_score, self._embedder.name)
+        hits = await asyncio.to_thread(self.index.search, question, limit, cut_off)
         return [
             Passage(
                 document=p["document"],
@@ -120,7 +135,7 @@ _shared_lock = threading.Lock()
 
 
 def get_knowledge_base() -> KnowledgeBase:
-    """Created on first use, then reused - loading the model takes several seconds.
+    """Create the shared index on first use.
 
     The lock stops two first requests arriving together from each creating one. That
     matters: Qdrant's local mode allows only one client per folder.
@@ -128,10 +143,19 @@ def get_knowledge_base() -> KnowledgeBase:
     global _shared
     with _shared_lock:
         if _shared is None:
-            from app.features.knowledge.embeddings import Embedder
-
-            store = VectorStore(QdrantClient(path=settings.qdrant_path), settings.knowledge_collection)
-            _shared = KnowledgeBase(Embedder(settings.embedding_model), store, settings.knowledge_max_chunk_tokens)
+            if settings.knowledge_search == "openrouter":
+                embedder = Embedder(settings.embedding_model, settings.openrouter_api_key)
+                cloud = bool(settings.qdrant_url or settings.qdrant_api_key)
+                client = (
+                    cloud_client(settings.qdrant_url, settings.qdrant_api_key)
+                    if cloud else QdrantClient(path=settings.qdrant_path)
+                )
+                store = VectorStore(client, settings.openrouter_collection, cloud=cloud)
+                index = EmbeddedIndex(embedder, store)
+            else:
+                client = cloud_client(settings.qdrant_url, settings.qdrant_api_key, inference=True)
+                index = HostedIndex(client, settings.knowledge_collection, settings.knowledge_search)
+            _shared = KnowledgeBase(index, settings.knowledge_max_chunk_tokens)
         return _shared
 
 
@@ -140,5 +164,5 @@ def close_knowledge_base() -> None:
     global _shared
     with _shared_lock:
         if _shared is not None:
-            _shared._store.close()
+            _shared.index.close()
             _shared = None

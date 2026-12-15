@@ -8,9 +8,7 @@
   3. A context label on every chunk ("Document > Heading"), so a chunk that just says
      "Do not rinse your mouth" still carries what it is about.
 
-Sizes are counted in the embedding model's own tokens. The model only reads its first
-512 tokens and silently ignores the rest, so measuring in words or characters could let
-the end of a chunk go unsearchable without anyone noticing.
+Chunk sizes are estimated locally so splitting requires no network requests.
 """
 
 import re
@@ -20,6 +18,11 @@ from dataclasses import dataclass
 from app.features.knowledge.pdf_reader import ParsedDocument
 
 CountTokens = Callable[[str], int]
+
+
+def estimate_tokens(text: str) -> int:
+    """Estimate English text length without loading a tokenizer on the server."""
+    return (len(text.encode("utf-8")) + 2) // 3
 
 # The overlap repeats the last piece of one part at the start of the next, but only if
 # that piece is small. Repeating a huge piece would just make two near-identical chunks.
