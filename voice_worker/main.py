@@ -30,7 +30,7 @@ def create_session() -> AgentSession:
         stt=inference.STT(model=os.getenv("VOICE_STT_MODEL", "deepgram/nova-3"), language="en"),
         tts=inference.TTS(
             model=os.getenv("VOICE_TTS_MODEL", "cartesia/sonic-3"),
-            voice=os.getenv("VOICE_TTS_VOICE", "9626c31c-bec5-4cca-baa8-f8ba9e84c8bc"),
+            voice=os.getenv("VOICE_TTS_VOICE", "3d5ce2fb-e56c-42f0-9ed9-4662484063b4"),
         ),
         user_away_timeout=40,
     )
