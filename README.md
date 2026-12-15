@@ -254,6 +254,9 @@ python -m evals.run
 For the optional PostgreSQL check, set `TEST_POSTGRES_URL` in the test process
 to a direct test database connection string. Run `python -m pytest tests/test_postgres.py`.
 The check creates a temporary schema inside a transaction and rolls it back.
+Run `python -m pytest tests/test_voice_postgres.py` with the same variable to verify
+voice session handoff between two Python processes. This test creates a separate,
+uniquely named schema and removes it after both processes finish.
 
 ## API
 
@@ -303,8 +306,9 @@ Deliberately out of scope, and why:
   one-time code by SMS. A shared family phone would be one guest record.
 - **Groq's free tier is the bottleneck** - 8,000 tokens a minute and 200,000 a day per
   model. Someone chatting quickly waits; heavy use would need a paid tier.
-- **In-memory rate limits and voice sessions** require one API process until shared
-  storage is added.
+- **Request rate limits** apply per API process. Voice sessions and the concurrent
+  call limit are shared through PostgreSQL. See [voice setup](docs/voice.md) for
+  encryption, expiry and cleanup.
 - **Schema changes** need versioned migrations. The SQLite import handles the initial
   move to PostgreSQL. Startup creates missing tables and leaves existing tables unchanged.
 - **An unknown treatment URL returns 200 with `noindex`, not 404**, because the layout

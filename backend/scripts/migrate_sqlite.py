@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 
 from app.db.init_db import Base
 from app.db.session import build_engine
+from app.features.voice.models import VoiceSession
 
 
 async def copy_clinic(source: AsyncConnection, target: AsyncConnection) -> dict[str, int]:
@@ -24,6 +25,10 @@ async def copy_clinic(source: AsyncConnection, target: AsyncConnection) -> dict[
     await target.run_sync(Base.metadata.create_all, checkfirst=False)
     counts = {}
     for table in Base.metadata.sorted_tables:
+        # Active calls belong to the running deployment. Older SQLite files
+        # also predate this table entirely.
+        if table is VoiceSession.__table__:
+            continue
         query = select(table)
         rows = (await source.execute(query)).mappings().all()
         if rows:

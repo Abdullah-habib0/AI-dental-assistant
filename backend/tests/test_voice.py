@@ -1,5 +1,6 @@
 import asyncio
 import time
+from datetime import timedelta
 
 import jwt
 import pytest
@@ -10,7 +11,10 @@ from app.agent.graph import TurnResult, build_agent_graph, run_turn
 from app.agent.tools import search_clinic_documents
 from app.agent.voice_prompts import UNAVAILABLE
 from app.core.config import settings
+from app.core.time import utcnow
+from app.db.session import SessionLocal
 from app.features.voice import routes, service
+from app.features.voice.models import VoiceSession
 from tests.test_agent import FakeModel, scripted
 
 API = "/api/v1/voice"
@@ -29,8 +33,6 @@ def voice(monkeypatch):
     monkeypatch.setattr(settings, "groq_api_key", "test")
     routes.token_limit.reset()
     yield
-    for key in list(service._calls):
-        service.end(key)
     llm.get_voice_agent.cache_clear()
 
 
@@ -66,22 +68,69 @@ async def test_worker_authentication_and_cleanup(client):
     assert (await client.post(API + "/start", headers=WORKER, json=call)).status_code == 409
     for _ in range(2):
         assert (await client.post(API + "/end", headers=WORKER, json=call)).status_code == 204
-    assert not service._calls
+    async with SessionLocal() as session:
+        assert await session.get(VoiceSession, call["call_id"]) is None
 
 
 async def test_abandoned_call_expires_and_releases_capacity(client, monkeypatch):
     monkeypatch.setattr(settings, "voice_max_duration_seconds", 1)
     call = await join(client)
     await asyncio.sleep(1.1)
-    assert not service._calls
+    late = dict(call, turn_id=1, text="late")
+    assert (await client.post(API + "/turn", headers=WORKER, json=late)).status_code == 410
+    async with SessionLocal() as session:
+        assert await session.get(VoiceSession, call["call_id"]) is None
     assert (await join(client)) != call
 
 
 async def test_voice_token_rate_limited_even_after_disconnect(client):
     for _ in range(3):
         call = await join(client)
-        service.end(call["call_id"])
+        assert (await client.post(API + "/end", headers=WORKER, json=call)).status_code == 204
     assert (await client.post(API + "/token", headers=WEB)).status_code == 429
+
+
+async def test_concurrent_reservations_and_starts(client):
+    requests = [client.post(API + "/token", headers=WEB) for _ in range(2)]
+    winner, busy = sorted(await asyncio.gather(*requests), key=lambda r: r.status_code)
+    assert (winner.status_code, busy.status_code) == (200, 429)
+    claims = jwt.decode(winner.json()["token"], settings.livekit_api_secret, algorithms=["HS256"])
+    call = {"call_id": claims["video"]["room"]}
+    starts = [client.post(API + "/start", headers=WORKER, json=call) for _ in range(2)]
+    assert sorted(r.status_code for r in await asyncio.gather(*starts)) == [200, 409]
+
+
+async def test_expired_reservation_is_replaced(client):
+    token = (await client.post(API + "/token", headers=WEB)).json()["token"]
+    room = jwt.decode(token, settings.livekit_api_secret, algorithms=["HS256"])["video"]["room"]
+    async with SessionLocal.begin() as session:
+        reservation = await session.get(VoiceSession, room)
+        reservation.expires_at = utcnow() - timedelta(seconds=1)
+    await join(client)
+    async with SessionLocal() as session:
+        assert await session.get(VoiceSession, room) is None
+    late = await client.post(API + "/start", headers=WORKER, json={"call_id": room})
+    assert late.status_code == 409
+
+
+async def test_context_is_encrypted_and_bounded(client, monkeypatch):
+    async def answer(graph, history, message, user):
+        return TurnResult("private response", [], "routine")
+
+    monkeypatch.setattr(service, "get_voice_agent", lambda: None)
+    monkeypatch.setattr(service, "run_turn", answer)
+    call = await join(client)
+    for n in range(1, service.CONTEXT_TURNS + 2):
+        data = dict(call, turn_id=n, text=f"private question {n}", played_turn_id=n - 1 or None)
+        assert (await client.post(API + "/turn", headers=WORKER, json=data)).status_code == 200
+    async with SessionLocal() as session:
+        row = await session.get(VoiceSession, call["call_id"])
+        assert b"private" not in row.encrypted_context
+        context = service.Context.open(service._cipher(row.id), row.encrypted_context)
+        assert len(context.turns) == service.CONTEXT_TURNS
+        assert context.turns[0] == ["private question 2", "private response"]
+    monkeypatch.setattr(settings, "secret_key", "wrong-deployment-key")
+    assert (await client.post(API + "/turn", headers=WORKER, json=data)).status_code == 410
 
 
 async def test_deduplication_interruptions_and_isolation(client, monkeypatch):
@@ -108,7 +157,7 @@ async def test_deduplication_interruptions_and_isolation(client, monkeypatch):
     await send(b, 1, "hello")
     assert (await send(a, 3, "goodbye", 2)).json()["end_call"]
     assert seen == [[], ["one"], [], ["one", "two", "answer two"]]
-    service.end(a["call_id"])
+    assert (await client.post(API + "/end", headers=WORKER, json=a)).status_code == 204
     assert (await send(a, 4, "late")).status_code == 410
 
 
@@ -129,6 +178,41 @@ async def test_new_speech_supersedes_slow_answer(client, monkeypatch):
     fast = await client.post(API + "/turn", headers=WORKER, json=dict(call, turn_id=2, text="fast"))
     assert fast.json()["reply"] == "fast"
     assert (await slow).status_code == 409
+
+
+@pytest.mark.parametrize("action", ["hangup", "new_turn"])
+async def test_other_instance_invalidates_pending_reply(action, client, monkeypatch):
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def answer(graph, history, message, user):
+        if message == "slow":
+            started.set()
+            await release.wait()
+        return TurnResult(message, [], "routine")
+
+    # Simulate another instance that cannot cancel this process's task.
+    monkeypatch.setattr(service, "_cancel_local", lambda *args, **kwargs: None)
+    monkeypatch.setattr(service, "get_voice_agent", lambda: None)
+    monkeypatch.setattr(service, "run_turn", answer)
+    call = await join(client)
+    first = dict(call, turn_id=1, text="slow")
+    second = dict(call, turn_id=2, text="second")
+    slow = asyncio.create_task(client.post(API + "/turn", headers=WORKER, json=first))
+    await asyncio.wait_for(started.wait(), 2)
+    try:
+        assert (await client.post(API + "/turn", headers=WORKER, json=first)).status_code == 409
+        if action == "hangup":
+            assert (await client.post(API + "/end", headers=WORKER, json=call)).status_code == 204
+        else:
+            assert (await client.post(API + "/turn", headers=WORKER, json=second)).status_code == 200
+    finally:
+        release.set()
+    assert (await slow).status_code == 409
+    followup = await client.post(API + "/turn", headers=WORKER, json=second)
+    if action == "hangup":
+        assert followup.status_code == 410
+    else:
+        assert followup.json()["reply"] == "second"
 
 
 @pytest.mark.parametrize("level", ["emergency", "urgent", "unavailable"])

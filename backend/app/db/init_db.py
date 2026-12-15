@@ -8,6 +8,7 @@ from app.features.auth import models as _auth_models  # noqa: F401
 from app.features.chat import models as _chat_models  # noqa: F401
 from app.features.clinic import models as _clinic_models  # noqa: F401
 from app.features.scheduling import models as _scheduling_models  # noqa: F401
+from app.features.voice import models as _voice_models  # noqa: F401
 
 
 async def create_tables(engine: AsyncEngine) -> None:

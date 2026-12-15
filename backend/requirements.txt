@@ -3,6 +3,7 @@ uvicorn[standard]
 sqlalchemy[asyncio]
 aiosqlite
 psycopg[binary]>=3.3,<4
+cryptography>=46
 pydantic-settings
 email-validator
 pyjwt
